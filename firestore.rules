@@ -1,0 +1,113 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structure:
+//
+// Collection: users
+// Document ID: {userId} (must match authenticated request.auth.uid)
+// Fields:
+//   - exercises: list (required, max 500 items) - User's exercise library
+//   - templates: list (required, max 500 items) - Workout day templates
+//   - cycleWeeks: list (required, max 500 items) - Training cycle week configs
+//   - workoutLogs: list (required, max 5000 items) - Completed workout logs
+//   - plateInventory: list (required, max 50 items) - Available barbell plates
+//   - drafts: map (required, max 50 keys) - Active in-progress workout drafts
+//   - updatedAt: timestamp (required, must equal request.time) - Server sync timestamp
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the document by path userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the user is the authorized, email-verified owner
+    function isAuthorizedUser(userId) {
+      return isOwner(userId) &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true &&
+             'email' in request.auth.token &&
+             request.auth.token.email == 'stephenparkerknight@gmail.com';
+    }
+
+    // Validate that all required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate that a field is a list and within max size
+    function isValidList(listData, maxSize) {
+      return listData is list && listData.size() <= maxSize;
+    }
+
+    // Validate that a field is a map and within max key count
+    function isValidMap(mapData, maxSize) {
+      return mapData is map && mapData.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in both create and update)
+    // ===============================================================
+
+    function isValidWorkoutJournalData(data) {
+      let allowedFields = [
+        'exercises',
+        'templates',
+        'cycleWeeks',
+        'workoutLogs',
+        'plateInventory',
+        'drafts',
+        'updatedAt'
+      ];
+
+      return hasRequiredFields(allowedFields) &&
+             hasOnlyAllowedFields(allowedFields) &&
+             isValidList(data.exercises, 500) &&
+             isValidList(data.templates, 500) &&
+             isValidList(data.cycleWeeks, 500) &&
+             isValidList(data.workoutLogs, 5000) &&
+             isValidList(data.plateInventory, 50) &&
+             isValidMap(data.drafts, 50) &&
+             data.updatedAt is timestamp &&
+             data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isAuthorizedUser(userId);
+      allow create: if isAuthorizedUser(userId) &&
+                       isValidWorkoutJournalData(request.resource.data);
+      allow update: if isAuthorizedUser(userId) &&
+                       isValidWorkoutJournalData(request.resource.data);
+      allow delete: if isAuthorizedUser(userId);
+    }
+
+    // Default deny all other paths and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
