@@ -13,12 +13,166 @@
   
   <!-- Tailwind CSS Play CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Firebase Configuration -->
+  <script src="firebase-config.js"></script>
+
+  <!-- Firebase Modular SDK (v11) -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+    import {
+      getAuth,
+      GoogleAuthProvider,
+      signInWithPopup,
+      signInWithRedirect,
+      getRedirectResult,
+      signOut,
+      onAuthStateChanged
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+    import {
+      initializeFirestore,
+      getFirestore,
+      persistentLocalCache,
+      persistentMultipleTabManager,
+      doc,
+      getDoc,
+      setDoc,
+      serverTimestamp
+    } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+
+    let app = null;
+    let auth = null;
+    let firestore = null;
+    const googleProvider = new GoogleAuthProvider();
+    googleProvider.setCustomParameters({
+      prompt: 'select_account',
+      ...(window.AUTHORIZED_EMAIL ? { login_hint: window.AUTHORIZED_EMAIL } : {})
+    });
+
+    function isConfigured() {
+      const cfg = window.FIREBASE_CONFIG;
+      return Boolean(
+        cfg &&
+        cfg.apiKey &&
+        cfg.apiKey !== 'YOUR_API_KEY' &&
+        cfg.projectId &&
+        cfg.projectId !== 'YOUR_PROJECT_ID'
+      );
+    }
+
+    function init() {
+      if (!isConfigured()) return false;
+      if (app) return true;
+      app = initializeApp(window.FIREBASE_CONFIG);
+      auth = getAuth(app);
+      try {
+        firestore = initializeFirestore(app, {
+          localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+        });
+      } catch (e) {
+        firestore = getFirestore(app);
+      }
+      return true;
+    }
+
+    window.FirebaseService = {
+      isConfigured,
+      init,
+      async checkRedirectResult() {
+        if (!auth) return null;
+        try {
+          return await getRedirectResult(auth);
+        } catch (e) {
+          console.warn('Redirect sign-in check failed:', e);
+          throw e;
+        }
+      },
+      async signInWithGoogle() {
+        if (!auth) throw new Error('Firebase is not configured.');
+        try {
+          return await signInWithPopup(auth, googleProvider);
+        } catch (err) {
+          if (err && (err.code === 'auth/popup-blocked' || err.code === 'auth/operation-not-supported-in-this-environment')) {
+            await signInWithRedirect(auth, googleProvider);
+            return null;
+          }
+          throw err;
+        }
+      },
+      async signOutUser() {
+        if (!auth) return;
+        await signOut(auth);
+      },
+      onAuthStateChanged(callback) {
+        if (!auth) return () => {};
+        return onAuthStateChanged(auth, callback);
+      },
+      async loadUserData(uid) {
+        if (!firestore || !uid) return null;
+        const ref = doc(firestore, 'users', uid);
+        const snap = await getDoc(ref);
+        return snap.exists() ? snap.data() : null;
+      },
+      async saveUserData(uid, data) {
+        if (!firestore || !uid) return;
+        const ref = doc(firestore, 'users', uid);
+        const payload = {
+          exercises: data.exercises || [],
+          templates: data.templates || [],
+          cycleWeeks: data.cycleWeeks || [],
+          workoutLogs: data.workoutLogs || [],
+          plateInventory: data.plateInventory || [],
+          drafts: data.drafts || {},
+          updatedAt: serverTimestamp()
+        };
+        await setDoc(ref, payload, { merge: true });
+      }
+    };
+
+    window.dispatchEvent(new Event('firebase-service-ready'));
+  </script>
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen font-sans antialiased pb-24">
   
   <!-- Loading Overlay -->
   <div id="loading-overlay" class="fixed inset-0 bg-slate-950/90 backdrop-blur-sm z-50 flex flex-col items-center justify-center space-y-3">
     <div class="text-amber-500 font-mono font-bold text-sm uppercase tracking-wider animate-pulse">Loading Journal...</div>
+  </div>
+
+  <!-- Auth / Sign-In Overlay -->
+  <div id="auth-overlay" class="hidden fixed inset-0 bg-slate-950/95 backdrop-blur-md z-50 flex items-center justify-center p-4">
+    <div class="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-sm p-6 space-y-5 shadow-2xl text-center">
+      <div class="space-y-1.5">
+        <div class="w-12 h-12 mx-auto rounded-xl bg-slate-950 border border-amber-500/40 flex items-center justify-center shadow-inner">
+          <span class="font-mono font-black text-2xl text-amber-500">W</span>
+        </div>
+        <h2 class="font-black text-amber-500 tracking-wider text-base uppercase pt-1">Workout Journal</h2>
+        <p class="text-xs text-slate-400">Sign in with Google to sync your training blocks, exercises, and workout history across devices.</p>
+      </div>
+
+      <div id="auth-config-warning" class="hidden bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-left space-y-1">
+        <p class="text-[11px] font-bold text-amber-400 uppercase tracking-wider">Firebase Setup Required</p>
+        <p class="text-[11px] text-slate-300 leading-relaxed">Add your Firebase project credentials to <code class="text-amber-300 font-mono">firebase-config.js</code> to enable Google Sign-In and cloud sync.</p>
+      </div>
+
+      <div id="auth-error" class="hidden bg-red-950/50 border border-red-500/40 rounded-xl p-2.5 text-xs text-red-300 text-left"></div>
+
+      <div class="space-y-2.5">
+        <button id="btn-google-signin" onclick="handleGoogleSignIn()" class="w-full bg-white hover:bg-slate-100 text-slate-900 font-bold py-3 px-4 rounded-xl shadow-lg transition-all flex items-center justify-center space-x-2.5 text-xs uppercase tracking-wider disabled:opacity-50">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"/>
+            <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"/>
+          </svg>
+          <span>Sign in with Google</span>
+        </button>
+
+        <button onclick="enterLocalMode()" class="w-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 font-bold py-2.5 rounded-xl text-[11px] uppercase tracking-wider transition-all">
+          Continue Offline (Local Only)
+        </button>
+      </div>
+    </div>
   </div>
 
   <!-- Header -->
@@ -29,6 +183,7 @@
         <div class="flex items-center space-x-2 mt-0.5">
           <span class="text-[9px] font-mono text-slate-400">Strength & Conditioning System</span>
           <span onclick="toggleStopwatchPause()" class="text-[9px] font-mono text-amber-400 font-bold bg-amber-500/10 px-1.5 py-0.2 rounded border border-amber-500/20 cursor-pointer hover:bg-amber-500/20 transition-all" title="Click to Pause/Resume Workout Timer" id="header-stopwatch">⏱ 00:00</span>
+          <span id="sync-status-badge" class="text-[9px] font-mono text-slate-400 bg-slate-800/80 px-1.5 py-0.2 rounded border border-slate-700">💾 Local</span>
         </div>
       </div>
       <button onclick="openProfileModal()" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1 shadow-sm">
@@ -124,6 +279,12 @@
         <button onclick="closeProfileModal()" class="text-slate-400 hover:text-slate-200 text-base font-bold">✕</button>
       </div>
       <div class="space-y-3">
+        <!-- Account & Cloud Sync -->
+        <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5">
+          <span class="text-[10px] font-black text-amber-500 uppercase tracking-wider block border-b border-slate-800 pb-1">Account & Cloud Sync</span>
+          <div id="account-profile-info" class="text-xs text-slate-300"></div>
+        </div>
+
         <!-- Routine & Builder Controls -->
         <div class="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2.5">
           <span class="text-[10px] font-black text-amber-500 uppercase tracking-wider block border-b border-slate-800 pb-1">Routine Management</span>
@@ -486,23 +647,87 @@
       ]
     };
 
-    function loadAppDataFromStorage() {
+    let currentUser = null;
+    let isLocalMode = false;
+    let firestoreSyncTimeout = null;
+    let authListenerAttached = false;
+
+    function cloneDefaultData() {
+      return JSON.parse(JSON.stringify(DEFAULT_DATA));
+    }
+
+    function normalizeDb(data) {
+      const base = cloneDefaultData();
+      const merged = data && typeof data === 'object' ? data : {};
+      return {
+        exercises: Array.isArray(merged.exercises) && merged.exercises.length ? merged.exercises : base.exercises,
+        templates: Array.isArray(merged.templates) && merged.templates.length ? merged.templates : base.templates,
+        cycleWeeks: Array.isArray(merged.cycleWeeks) && merged.cycleWeeks.length ? merged.cycleWeeks : base.cycleWeeks,
+        workoutLogs: Array.isArray(merged.workoutLogs) ? merged.workoutLogs : [],
+        plateInventory: Array.isArray(merged.plateInventory) && merged.plateInventory.length ? merged.plateInventory : base.plateInventory,
+        drafts: merged.drafts && typeof merged.drafts === 'object' ? merged.drafts : {}
+      };
+    }
+
+    function getLocalStorageKey() {
+      return currentUser ? `${STORAGE_KEY}_${currentUser.uid}` : STORAGE_KEY;
+    }
+
+    function loadAppDataFromStorage(key = STORAGE_KEY) {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = localStorage.getItem(key);
         if (!raw) {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(DEFAULT_DATA));
-          return JSON.parse(JSON.stringify(DEFAULT_DATA));
+          const def = normalizeDb(null);
+          localStorage.setItem(key, JSON.stringify(def));
+          return def;
         }
-        return JSON.parse(raw);
+        return normalizeDb(JSON.parse(raw));
       } catch (e) {
-        return JSON.parse(JSON.stringify(DEFAULT_DATA));
+        return normalizeDb(null);
       }
     }
 
-    function saveAppDataToStorage() {
+    function updateSyncBadge(status, label) {
+      const badge = document.getElementById('sync-status-badge');
+      if (!badge) return;
+      const styles = {
+        synced: 'text-emerald-400 bg-emerald-950/50 border-emerald-500/30',
+        syncing: 'text-amber-400 bg-amber-950/50 border-amber-500/30',
+        offline: 'text-amber-300 bg-slate-800/80 border-amber-500/30',
+        local: 'text-slate-400 bg-slate-800/80 border-slate-700'
+      };
+      badge.className = `text-[9px] font-mono px-1.5 py-0.2 rounded border ${styles[status] || styles.local}`;
+      badge.innerText = label;
+    }
+
+    async function syncToFirestoreNow() {
+      if (!currentUser || !window.FirebaseService) return;
+      updateSyncBadge('syncing', '⏳ Syncing...');
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+        await window.FirebaseService.saveUserData(currentUser.uid, db);
+        updateSyncBadge('synced', '☁️ Synced');
+      } catch (err) {
+        console.warn('Firestore sync failed (cached locally):', err);
+        updateSyncBadge('offline', '⚠️ Offline');
+      }
+    }
+
+    function saveAppDataToStorage(options = {}) {
+      try {
+        localStorage.setItem(getLocalStorageKey(), JSON.stringify(db));
       } catch (e) {}
+
+      if (currentUser && window.FirebaseService) {
+        if (firestoreSyncTimeout) clearTimeout(firestoreSyncTimeout);
+        if (options.debounceMs) {
+          updateSyncBadge('syncing', '⏳ Syncing...');
+          firestoreSyncTimeout = setTimeout(() => {
+            syncToFirestoreNow();
+          }, options.debounceMs);
+        } else {
+          syncToFirestoreNow();
+        }
+      }
     }
 
     let db = loadAppDataFromStorage();
@@ -536,61 +761,298 @@
     ];
     const CORE_CYCLES = ['CYCLE_HYBRID'];
 
-   window.addEventListener('DOMContentLoaded', () => {
-  try {
-    ['logger', 'library', 'history'].forEach(tab => {
-      const btn = document.getElementById(`nav-${tab}`);
-      if (btn) btn.addEventListener('click', (e) => { e.preventDefault(); switchTab(tab); });
-    });
+    function initializeAppUI() {
+      if (db.plateInventory) {
+        db.plateInventory.forEach(sp => {
+          const pObj = userPlates.find(up => up.weight === sp.weight);
+          if (pObj) pObj.pairs = sp.pairs;
+        });
+      }
 
-    if (db.plateInventory) {
-      db.plateInventory.forEach(sp => {
-        const pObj = userPlates.find(up => up.weight === sp.weight);
-        if (pObj) pObj.pairs = sp.pairs;
+      const uniqueCycles = [...new Set((db.templates || []).map(t => t.cycleid).filter(Boolean))];
+      if (!uniqueCycles.includes(state.cycleId)) {
+        state.cycleId = uniqueCycles[0] || 'CYCLE_HYBRID';
+      }
+
+      // --- AUTO-ADVANCE LOGIC BASED ON LAST LOGGED SESSION ---
+      const lastLog = (db.workoutLogs || []).slice(-1)[0];
+      if (lastLog) {
+        state.cycleId = lastLog.cycleid || state.cycleId;
+        const maxWeeks = getActiveCycleWeekCount();
+        let nextWeek = lastLog.weeknum || 1;
+
+        let currentDayNum = parseInt(String(lastLog.templateid || '').replace(/[^0-9]/g, '')) || 1;
+        let nextDayNum = currentDayNum + 1;
+
+        if (nextDayNum > 4) {
+          nextDayNum = 1;
+          nextWeek++;
+          if (nextWeek > maxWeeks) {
+            nextWeek = 1; // Loops back to Week 1 Day 1 upon cycle completion
+          }
+        }
+        state.weekNum = nextWeek;
+        state.dayId = `DAY_${nextDayNum}`;
+      }
+      // --------------------------------------------------------
+
+      updateCycleDropdownOptions();
+      renderWeekButtons();
+      renderDayButtons();
+      renderWorkoutDay();
+      renderAccountInfo();
+
+      startWorkoutStopwatch();
+      loadSessionDraft();
+    }
+
+    function showAuthOverlay(showConfigWarning = false) {
+      const overlay = document.getElementById('auth-overlay');
+      const warn = document.getElementById('auth-config-warning');
+      const signInBtn = document.getElementById('btn-google-signin');
+      const errBox = document.getElementById('auth-error');
+      if (errBox) errBox.classList.add('hidden');
+      if (warn) warn.classList.toggle('hidden', !showConfigWarning);
+      if (signInBtn) signInBtn.disabled = showConfigWarning;
+      if (overlay) overlay.classList.remove('hidden');
+    }
+
+    function hideAuthOverlay() {
+      const overlay = document.getElementById('auth-overlay');
+      if (overlay) overlay.classList.add('hidden');
+    }
+
+    function setLoadingOverlay(visible, text = 'Loading Journal...') {
+      const el = document.getElementById('loading-overlay');
+      if (!el) return;
+      const label = el.querySelector('div');
+      if (label) label.innerText = text;
+      el.classList.toggle('hidden', !visible);
+    }
+
+    async function handleGoogleSignIn() {
+      const errBox = document.getElementById('auth-error');
+      const btn = document.getElementById('btn-google-signin');
+      if (errBox) errBox.classList.add('hidden');
+      if (!window.FirebaseService || !window.FirebaseService.isConfigured()) {
+        showAuthOverlay(true);
+        return;
+      }
+      try {
+        if (btn) btn.disabled = true;
+        await window.FirebaseService.signInWithGoogle();
+      } catch (err) {
+        console.error('Google Sign-In failed:', err);
+        if (errBox) {
+          errBox.innerText = err && err.message ? err.message : 'Sign-in failed. Please try again.';
+          errBox.classList.remove('hidden');
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function handleSignOut() {
+      if (!window.FirebaseService) return;
+      try {
+        await window.FirebaseService.signOutUser();
+        closeProfileModal();
+      } catch (err) {
+        alert('Failed to sign out: ' + (err.message || err));
+      }
+    }
+
+    function enterLocalMode() {
+      isLocalMode = true;
+      currentUser = null;
+      db = loadAppDataFromStorage(STORAGE_KEY);
+      updateSyncBadge('local', '💾 Local');
+      hideAuthOverlay();
+      initializeAppUI();
+      setLoadingOverlay(false);
+    }
+
+    function renderAccountInfo() {
+      const container = document.getElementById('account-profile-info');
+      if (!container) return;
+      container.innerHTML = '';
+
+      if (currentUser) {
+        const row = document.createElement('div');
+        row.className = 'flex items-center justify-between gap-2';
+
+        const userWrap = document.createElement('div');
+        userWrap.className = 'flex items-center space-x-2.5 min-w-0';
+
+        if (currentUser.photoURL) {
+          const img = document.createElement('img');
+          img.src = currentUser.photoURL;
+          img.alt = 'Profile';
+          img.referrerPolicy = 'no-referrer';
+          img.className = 'w-8 h-8 rounded-full border border-amber-500/40 shrink-0';
+          userWrap.appendChild(img);
+        }
+
+        const textWrap = document.createElement('div');
+        textWrap.className = 'min-w-0';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'font-bold text-slate-100 truncate';
+        nameEl.textContent = currentUser.displayName || 'Google User';
+        const emailEl = document.createElement('div');
+        emailEl.className = 'text-[10px] text-slate-400 font-mono truncate';
+        emailEl.textContent = currentUser.email || '';
+        textWrap.appendChild(nameEl);
+        textWrap.appendChild(emailEl);
+        userWrap.appendChild(textWrap);
+
+        const btnGroup = document.createElement('div');
+        btnGroup.className = 'flex items-center space-x-1.5 shrink-0';
+
+        const syncBtn = document.createElement('button');
+        syncBtn.className = 'bg-slate-800 hover:bg-slate-700 text-amber-400 border border-slate-700 font-bold px-2 py-1.5 rounded-lg text-[10px] uppercase';
+        syncBtn.textContent = 'Sync';
+        syncBtn.onclick = () => syncToFirestoreNow();
+
+        const signOutBtn = document.createElement('button');
+        signOutBtn.className = 'bg-red-950/60 hover:bg-red-900/60 text-red-300 border border-red-500/30 font-bold px-2 py-1.5 rounded-lg text-[10px] uppercase';
+        signOutBtn.textContent = 'Sign Out';
+        signOutBtn.onclick = () => handleSignOut();
+
+        btnGroup.appendChild(syncBtn);
+        btnGroup.appendChild(signOutBtn);
+
+        row.appendChild(userWrap);
+        row.appendChild(btnGroup);
+        container.appendChild(row);
+      } else {
+        const wrap = document.createElement('div');
+        wrap.className = 'flex items-center justify-between gap-2';
+
+        const label = document.createElement('span');
+        label.className = 'text-[11px] text-slate-400';
+        label.textContent = 'Offline / Local storage mode';
+
+        const signInBtn = document.createElement('button');
+        signInBtn.className = 'bg-amber-500 hover:bg-amber-600 text-slate-950 font-black px-3 py-1.5 rounded-lg text-[10px] uppercase tracking-wider';
+        signInBtn.textContent = 'Google Sign-In';
+        signInBtn.onclick = () => {
+          closeProfileModal();
+          showAuthOverlay(!window.FirebaseService || !window.FirebaseService.isConfigured());
+        };
+
+        wrap.appendChild(label);
+        wrap.appendChild(signInBtn);
+        container.appendChild(wrap);
+      }
+    }
+
+    async function hydrateUserFromFirestore(user) {
+      setLoadingOverlay(true, 'Syncing Cloud Journal...');
+      try {
+        const remoteData = await window.FirebaseService.loadUserData(user.uid);
+        if (remoteData) {
+          db = normalizeDb(remoteData);
+          localStorage.setItem(getLocalStorageKey(), JSON.stringify(db));
+        } else {
+          // First-time sign-in: migrate any existing localStorage data if present
+          const existingLocal = localStorage.getItem(STORAGE_KEY);
+          if (existingLocal) {
+            try {
+              db = normalizeDb(JSON.parse(existingLocal));
+            } catch (e) {
+              db = normalizeDb(null);
+            }
+          } else {
+            db = normalizeDb(null);
+          }
+          localStorage.setItem(getLocalStorageKey(), JSON.stringify(db));
+          await window.FirebaseService.saveUserData(user.uid, db);
+        }
+        updateSyncBadge('synced', '☁️ Synced');
+      } catch (err) {
+        console.warn('Could not fetch from Firestore, falling back to local cache:', err);
+        db = loadAppDataFromStorage(getLocalStorageKey());
+        updateSyncBadge('offline', '⚠️ Offline');
+      }
+      initializeAppUI();
+      setLoadingOverlay(false);
+    }
+
+    function startFirebaseAuthFlow() {
+      if (authListenerAttached) return;
+      if (!window.FirebaseService || !window.FirebaseService.isConfigured()) {
+        setLoadingOverlay(false);
+        showAuthOverlay(true);
+        return;
+      }
+
+      authListenerAttached = true;
+      window.FirebaseService.init();
+      window.FirebaseService.checkRedirectResult().catch(err => {
+        const errBox = document.getElementById('auth-error');
+        if (errBox && err && err.message) {
+          errBox.innerText = err.message;
+          errBox.classList.remove('hidden');
+        }
+      });
+
+      window.FirebaseService.onAuthStateChanged(async (user) => {
+        if (user) {
+          const allowedEmail = (window.AUTHORIZED_EMAIL || '').trim().toLowerCase();
+          const userEmail = (user.email || '').trim().toLowerCase();
+          if (allowedEmail && userEmail !== allowedEmail) {
+            await window.FirebaseService.signOutUser();
+            currentUser = null;
+            setLoadingOverlay(false);
+            showAuthOverlay(false);
+            const errBox = document.getElementById('auth-error');
+            if (errBox) {
+              errBox.innerText = `Access denied for ${user.email || 'this account'}. Please sign in with ${window.AUTHORIZED_EMAIL}.`;
+              errBox.classList.remove('hidden');
+            }
+            return;
+          }
+          isLocalMode = false;
+          currentUser = user;
+          hideAuthOverlay();
+          await hydrateUserFromFirestore(user);
+        } else {
+          currentUser = null;
+          if (!isLocalMode) {
+            setLoadingOverlay(false);
+            showAuthOverlay(false);
+          }
+          renderAccountInfo();
+        }
       });
     }
 
-    const uniqueCycles = [...new Set((db.templates || []).map(t => t.cycleid).filter(Boolean))];
-    if (!uniqueCycles.includes(state.cycleId)) {
-      state.cycleId = uniqueCycles[0] || 'CYCLE_HYBRID_OLY_12W';
-    }
+    window.addEventListener('DOMContentLoaded', () => {
+      try {
+        ['logger', 'library', 'history'].forEach(tab => {
+          const btn = document.getElementById(`nav-${tab}`);
+          if (btn) btn.addEventListener('click', (e) => { e.preventDefault(); switchTab(tab); });
+        });
 
-    // --- AUTO-ADVANCE LOGIC BASED ON LAST LOGGED SESSION ---
-    const lastLog = (db.workoutLogs || []).slice(-1)[0];
-    if (lastLog) {
-      state.cycleId = lastLog.cycleid || state.cycleId;
-      const maxWeeks = getActiveCycleWeekCount();
-      let nextWeek = lastLog.weeknum || 1;
-      
-      let currentDayNum = parseInt(String(lastLog.templateid || '').replace(/[^0-9]/g, '')) || 1;
-      let nextDayNum = currentDayNum + 1;
-      
-      if (nextDayNum > 4) {
-        nextDayNum = 1;
-        nextWeek++;
-        if (nextWeek > maxWeeks) {
-          nextWeek = 1; // Loops back to Week 1 Day 1 upon cycle completion
+        if (window.FirebaseService) {
+          startFirebaseAuthFlow();
+        } else {
+          let resolved = false;
+          window.addEventListener('firebase-service-ready', () => {
+            resolved = true;
+            startFirebaseAuthFlow();
+          }, { once: true });
+          setTimeout(() => {
+            if (!resolved && !window.FirebaseService) {
+              enterLocalMode();
+            }
+          }, 3000);
         }
+      } catch (err) {
+        console.error('Initialization error:', err);
+        setLoadingOverlay(false);
       }
-      state.weekNum = nextWeek;
-      state.dayId = `DAY_${nextDayNum}`;
-    }
-    // --------------------------------------------------------
-
-    updateCycleDropdownOptions();
-    renderWeekButtons();
-    renderDayButtons();
-    renderWorkoutDay();
-
-    startWorkoutStopwatch();
-    loadSessionDraft();
-  } catch (err) {
-    console.error('Initialization error:', err);
-  } finally {
-    const loadingOverlay = document.getElementById('loading-overlay');
-    if (loadingOverlay) loadingOverlay.classList.add('hidden');
-  }
-});
+    });
 
     function startWorkoutStopwatch() {
       if (stopwatchInterval) clearInterval(stopwatchInterval);
@@ -1358,8 +1820,13 @@
       alert('Home gym plate inventory saved!');
     }
 
+    function getDraftKey() {
+      const prefix = currentUser ? `${currentUser.uid}_` : '';
+      return `${prefix}workout_draft_${state.cycleId}_${state.weekNum}_${state.dayId}`;
+    }
+
     function saveSessionDraft() {
-      const draftKey = `workout_draft_${state.cycleId}_${state.weekNum}_${state.dayId}`;
+      const draftKey = getDraftKey();
       const inputs = document.querySelectorAll('#exercise-cards input');
       const draftData = {};
       inputs.forEach(inp => {
@@ -1367,32 +1834,45 @@
       });
       draftData.notes = document.getElementById('session-notes')?.value || '';
       localStorage.setItem(draftKey, JSON.stringify(draftData));
+
+      if (!db.drafts) db.drafts = {};
+      db.drafts[draftKey] = draftData;
+      saveAppDataToStorage({ debounceMs: 1200 });
     }
 
     function loadSessionDraft() {
-      const draftKey = `workout_draft_${state.cycleId}_${state.weekNum}_${state.dayId}`;
-      const saved = localStorage.getItem(draftKey);
-      if (!saved) return;
-      try {
-        const draftData = JSON.parse(saved);
-        Object.keys(draftData).forEach(id => {
-          if (id === 'notes') {
-            const notesEl = document.getElementById('session-notes');
-            if (notesEl) notesEl.value = draftData.notes;
-          } else {
-            const el = document.getElementById(id);
-            if (el) {
-              if (el.type === 'checkbox') el.checked = draftData[id];
-              else el.value = draftData[id];
-            }
+      const draftKey = getDraftKey();
+      let draftData = (db.drafts && db.drafts[draftKey]) ? db.drafts[draftKey] : null;
+      if (!draftData) {
+        const saved = localStorage.getItem(draftKey);
+        if (!saved) return;
+        try {
+          draftData = JSON.parse(saved);
+        } catch (e) {
+          return;
+        }
+      }
+      Object.keys(draftData).forEach(id => {
+        if (id === 'notes') {
+          const notesEl = document.getElementById('session-notes');
+          if (notesEl) notesEl.value = draftData.notes;
+        } else {
+          const el = document.getElementById(id);
+          if (el) {
+            if (el.type === 'checkbox') el.checked = draftData[id];
+            else el.value = draftData[id];
           }
-        });
-      } catch (e) {}
+        }
+      });
     }
 
     function clearSessionDraft() {
-      const draftKey = `workout_draft_${state.cycleId}_${state.weekNum}_${state.dayId}`;
+      const draftKey = getDraftKey();
       localStorage.removeItem(draftKey);
+      if (db.drafts && db.drafts[draftKey]) {
+        delete db.drafts[draftKey];
+        saveAppDataToStorage();
+      }
     }
 
     function openProfileModal() {
